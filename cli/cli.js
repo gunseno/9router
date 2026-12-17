@@ -6,6 +6,7 @@ const fs = require("fs");
 const https = require("https");
 const net = require("net");
 const os = require("os");
+const crypto = require("crypto");
 
 // Poll until the server accepts TCP connections on port, or timeout — avoids blind fixed waits.
 function waitServerReady(port, { timeoutMs = 15000, intervalMs = 150 } = {}) {
@@ -114,7 +115,44 @@ try { ensureTrayRuntime({ silent: true }); } catch {}
 
 // Configuration constants
 const APP_NAME = pkg.name; // Use from package.json
-const INSTALL_CMD_LATEST = `npm i -g ${APP_NAME}@latest --prefer-online`;
+const GITHUB_OWNER = "gunseno";
+const GITHUB_REPO = "9router";
+const INSTALL_CMD_LATEST = `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}/releases/latest`;
+let cachedLatestRelease = null;
+
+function resolveUpdaterDir() {
+  const candidates = [
+    path.join(__dirname, "app", "src", "lib", "updater"),
+    path.join(__dirname, "..", "src", "lib", "updater"),
+  ];
+  return candidates.find((dir) => fs.existsSync(path.join(dir, "githubRelease.js"))) || candidates[0];
+}
+
+function loadGithubReleaseHelper() {
+  return require(path.join(resolveUpdaterDir(), "githubRelease.js"));
+}
+
+function ensureCliRuntimeUpdater() {
+  const srcDir = resolveUpdaterDir();
+  const destDir = path.join(getAppDataDir(), "runtime", "updater");
+  fs.mkdirSync(destDir, { recursive: true });
+  const files = fs.readdirSync(srcDir).filter((name) => name.endsWith(".js"));
+  for (const name of files) {
+    const src = path.join(srcDir, name);
+    const dest = path.join(destDir, name);
+    const srcHash = crypto.createHash("sha256").update(fs.readFileSync(src)).digest("hex");
+    let destHash = "";
+    if (fs.existsSync(dest)) {
+      try {
+        destHash = crypto.createHash("sha256").update(fs.readFileSync(dest)).digest("hex");
+      } catch { destHash = ""; }
+    }
+    if (srcHash !== destHash) {
+      fs.copyFileSync(src, dest);
+    }
+  }
+  return path.join(destDir, "updater.js");
+}
 
 const DEFAULT_PORT = 20128;
 const DEFAULT_HOST = "0.0.0.0";
@@ -219,24 +257,51 @@ function compareVersions(a, b) {
 
 // Get app data dir (matches app/src/lib/dataDir.js convention)
 function getAppDataDir() {
+  if (process.env.DATA_DIR) {
+    return path.resolve(process.env.DATA_DIR);
+  }
+
   return process.platform === "win32"
-    ? path.join(process.env.APPDATA || "", "9router")
+    ? path.join(process.env.APPDATA || path.join(os.homedir(), "AppData", "Roaming"), "9router")
     : path.join(os.homedir(), ".9router");
 }
+function getProcessCommandLineCli(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return "";
+  try {
+    if (process.platform === "win32") {
+      const cmd = `powershell -NonInteractive -WindowStyle Hidden -Command "(Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}' -ErrorAction SilentlyContinue).CommandLine"`;
+      return String(execSync(cmd, { encoding: "utf8", windowsHide: true, timeout: 3000 }) || "").trim();
+    }
+    return String(execSync(`ps -p ${pid} -o command= 2>/dev/null`, { encoding: "utf8", timeout: 3000 }) || "").trim();
+  } catch {
+    return "";
+  }
+}
 
-// Kill PID from file (best-effort, removes file after)
-function killByPidFile(pidFile) {
+function isExpectedCliPid(pid, requiredTokens = []) {
+  if (!Number.isSafeInteger(pid) || pid <= 0 || pid === process.pid) return false;
+  try { process.kill(pid, 0); } catch { return false; }
+  if (!Array.isArray(requiredTokens) || requiredTokens.length === 0) return true;
+  const cmdLine = getProcessCommandLineCli(pid).toLowerCase();
+  if (!cmdLine) return false;
+  return requiredTokens.every((t) => cmdLine.includes(String(t).toLowerCase()));
+}
+
+// Kill PID from file (verifies process identity before killing, removes file after)
+function killByPidFile(pidFile, expectedTokens = []) {
   try {
     if (!fs.existsSync(pidFile)) return;
     const pid = parseInt(fs.readFileSync(pidFile, "utf8").trim(), 10);
-    if (!pid) return;
-    try {
-      if (process.platform === "win32") {
-        execSync(`taskkill /F /T /PID ${pid}`, { stdio: "ignore", windowsHide: true, timeout: 3000 });
-      } else {
-        process.kill(pid, "SIGKILL");
-      }
-    } catch { }
+    if (!Number.isSafeInteger(pid) || pid <= 0) return;
+    if (isExpectedCliPid(pid, expectedTokens)) {
+      try {
+        if (process.platform === "win32") {
+          execSync(`taskkill /F /T /PID ${pid}`, { stdio: "ignore", windowsHide: true, timeout: 3000 });
+        } else {
+          process.kill(pid, "SIGKILL");
+        }
+      } catch { }
+    }
     try { fs.unlinkSync(pidFile); } catch { }
   } catch { }
 }
@@ -244,8 +309,8 @@ function killByPidFile(pidFile) {
 // Kill tunnel processes (cloudflared/tailscale) by their PID files
 function killTunnelByPidFile() {
   const tunnelDir = path.join(getAppDataDir(), "tunnel");
-  killByPidFile(path.join(tunnelDir, "cloudflared.pid"));
-  killByPidFile(path.join(tunnelDir, "tailscale.pid"));
+  killByPidFile(path.join(tunnelDir, "cloudflared.pid"), ["cloudflared"]);
+  killByPidFile(path.join(tunnelDir, "tailscale.pid"), ["tailscale"]);
 }
 
 // Kill cloudflared whose --url targets this app's port (covers stale PID file case).
@@ -303,8 +368,9 @@ function killAllAppProcesses() {
             // Avoids killing editors/grep/strace/cursor that just have "9router" in cmdline.
             const cmd = line.toLowerCase();
             const isAppProcess =
-              (cmd.includes("node") && cmd.includes("9router") && (cmd.includes("cli.js") || cmd.includes("\\9router") || cmd.includes("/9router")))
-              || cmd.includes("next-server");
+              cmd.includes("node") &&
+              cmd.includes("9router") &&
+              (cmd.includes("cli.js") || cmd.includes("custom-server.js") || cmd.includes("next-server"));
             if (isAppProcess) {
               const match = line.match(/^"(\d+)"/);
               if (match && match[1] && match[1] !== process.pid.toString()) {
@@ -329,8 +395,9 @@ function killAllAppProcesses() {
             // Avoids killing grep/strace/editors/cursor that incidentally match "9router".
             const cmd = line.toLowerCase();
             const isAppProcess =
-              (cmd.includes("node") && cmd.includes("9router") && (cmd.includes("cli.js") || cmd.includes("/9router")))
-              || cmd.includes("next-server");
+              cmd.includes("node") &&
+              cmd.includes("9router") &&
+              (cmd.includes("cli.js") || cmd.includes("custom-server.js") || cmd.includes("next-server"));
             if (isAppProcess) {
               const parts = line.trim().split(/\s+/);
               const pid = parts[1];
@@ -385,32 +452,34 @@ function waitForExit(pid, timeoutMs) {
   return false;
 }
 
-// Kill MIT server by PID file (runs privileged, needs special handling)
-// Sends SIGTERM first so MIT can clean up host entries before dying.
+// Kill MITM server by PID file (runs privileged, verifies process identity first)
+// Sends SIGTERM first so MITM can clean up host entries before dying.
 function killProxyByPidFile() {
   try {
     const pidFile = path.join(getAppDataDir(), "mitm", ".mitm.pid");
     if (!fs.existsSync(pidFile)) return;
     const pid = parseInt(fs.readFileSync(pidFile, "utf8").trim(), 10);
-    if (!pid) return;
+    if (!Number.isSafeInteger(pid) || pid <= 0) return;
 
-    if (process.platform === "win32") {
-      // Graceful first (lets server cleanup hosts), then force
-      try { execSync(`taskkill /T /PID ${pid}`, { stdio: "ignore", windowsHide: true, timeout: 2000 }); } catch { }
-      if (!waitForExit(pid, 1500)) {
-        try { execSync(`taskkill /F /T /PID ${pid}`, { stdio: "ignore", windowsHide: true, timeout: 3000 }); } catch { }
-      }
-      // Last-resort: PowerShell Stop-Process (sometimes succeeds where taskkill fails on admin processes)
-      if (!waitForExit(pid, 500)) {
-        try { execSync(`powershell -NonInteractive -WindowStyle Hidden -Command "Stop-Process -Id ${pid} -Force"`, { stdio: "ignore", windowsHide: true, timeout: 3000 }); } catch { }
-      }
-    } else {
-      // SIGTERM via cached sudo token first
-      try { execSync(`sudo -n kill -TERM ${pid} 2>/dev/null`, { stdio: "ignore", timeout: 2000 }); }
-      catch { try { process.kill(pid, "SIGTERM"); } catch { } }
-      if (!waitForExit(pid, 1500)) {
-        try { execSync(`sudo -n kill -9 ${pid} 2>/dev/null`, { stdio: "ignore", timeout: 2000 }); }
-        catch { try { process.kill(pid, "SIGKILL"); } catch { } }
+    if (isExpectedCliPid(pid, ["mitm"])) {
+      if (process.platform === "win32") {
+        // Graceful first (lets server cleanup hosts), then force
+        try { execSync(`taskkill /T /PID ${pid}`, { stdio: "ignore", windowsHide: true, timeout: 2000 }); } catch { }
+        if (!waitForExit(pid, 1500)) {
+          try { execSync(`taskkill /F /T /PID ${pid}`, { stdio: "ignore", windowsHide: true, timeout: 3000 }); } catch { }
+        }
+        // Last-resort: PowerShell Stop-Process (sometimes succeeds where taskkill fails on admin processes)
+        if (!waitForExit(pid, 500)) {
+          try { execSync(`powershell -NonInteractive -WindowStyle Hidden -Command "Stop-Process -Id ${pid} -Force"`, { stdio: "ignore", windowsHide: true, timeout: 3000 }); } catch { }
+        }
+      } else {
+        // SIGTERM via cached sudo token first
+        try { execSync(`sudo -n kill -TERM ${pid} 2>/dev/null`, { stdio: "ignore", timeout: 2000 }); }
+        catch { try { process.kill(pid, "SIGTERM"); } catch { } }
+        if (!waitForExit(pid, 1500)) {
+          try { execSync(`sudo -n kill -9 ${pid} 2>/dev/null`, { stdio: "ignore", timeout: 2000 }); }
+          catch { try { process.kill(pid, "SIGKILL"); } catch { } }
+        }
       }
     }
     try { fs.unlinkSync(pidFile); } catch { }
@@ -482,51 +551,25 @@ function isRestrictedEnvironment() {
   return null;
 }
 
-// Check if new version available, return latest version or null
-function checkForUpdate() {
-  return new Promise((resolve) => {
-    if (skipUpdate) {
-      resolve(null);
-      return;
-    }
+// Check if new version available on GitHub Releases (gunseno/9router), return latest version or null
+async function checkForUpdate() {
+  if (skipUpdate) return null;
 
-    // Silent: runs in parallel with server startup, whose spinner owns the line.
-    let resolved = false;
-
-    const safetyTimeout = setTimeout(() => {
-      if (!resolved) {
-        resolved = true;
-        resolve(null);
-      }
-    }, 8000);
-
-    const done = (version) => {
-      if (resolved) return;
-      resolved = true;
-      clearTimeout(safetyTimeout);
-      resolve(version);
-    };
-
-    const req = https.get(`https://registry.npmjs.org/${pkg.name}/latest`, { timeout: 3000 }, (res) => {
-      let data = "";
-      res.on("data", chunk => data += chunk);
-      res.on("end", () => {
-        try {
-          const latest = JSON.parse(data);
-          if (latest.version && compareVersions(latest.version, pkg.version) > 0) {
-            done(latest.version);
-          } else {
-            done(null);
-          }
-        } catch (e) {
-          done(null);
-        }
-      });
+  try {
+    const { fetchLatestGithubRelease } = loadGithubReleaseHelper();
+    const release = await fetchLatestGithubRelease({
+      owner: GITHUB_OWNER,
+      repo: GITHUB_REPO,
+      timeoutMs: 5000,
     });
-
-    req.on("error", () => done(null));
-    req.on("timeout", () => { req.destroy(); done(null); });
-  });
+    if (release && release.version && compareVersions(release.version, pkg.version) > 0) {
+      cachedLatestRelease = release;
+      return release.version;
+    }
+  } catch {
+    // Silent: runs in parallel with server startup
+  }
+  return null;
 }
 
 // Open browser
@@ -811,17 +854,58 @@ function startServer(updatePromise) {
         const choice = await showInterfaceMenu(latestVersion);
 
         if (choice === "update") {
-          isShuttingDown = true;
           const { clearScreen } = require("./src/cli/utils/display");
+          const { confirm, pause } = require("./src/cli/utils/input");
           clearScreen();
-          console.log(`\n⬆  Update v${pkg.version} → v${latestVersion}\n`);
-          console.log(`Run this after exit:\n`);
-          console.log(`   \x1b[33m${INSTALL_CMD_LATEST}\x1b[0m\n`);
-          cleanup();
-          await killAllAppProcesses(port);
-          await killProcessOnPort(port);
-          setTimeout(() => process.exit(0), 200);
-          return;
+          const dataDir = getAppDataDir();
+          const releaseUrl = cachedLatestRelease?.releaseUrl || `${INSTALL_CMD_LATEST}`;
+          console.log(`\n⬆  Update ${APP_NAME} v${pkg.version} → v${latestVersion}\n`);
+          console.log(`   Source   : ${releaseUrl}`);
+          console.log(`   Data dir : ${dataDir} (will be preserved)\n`);
+
+          const ok = await confirm("Download, verify SHA-256, install update, and restart 9Router?");
+          if (!ok) {
+            continue;
+          }
+
+          try {
+            const runtimeUpdaterPath = ensureCliRuntimeUpdater();
+            const watchPids = [process.pid, server?.pid].filter((p) => Number.isSafeInteger(p) && p > 0);
+            const child = spawn(RUNTIME, [runtimeUpdaterPath], {
+              detached: true,
+              stdio: "ignore",
+              windowsHide: true,
+              env: {
+                ...process.env,
+                DATA_DIR: dataDir,
+                UPDATER_PKG_NAME: APP_NAME,
+                UPDATER_GITHUB_OWNER: GITHUB_OWNER,
+                UPDATER_GITHUB_REPO: GITHUB_REPO,
+                UPDATER_TARGET_VERSION: String(latestVersion),
+                UPDATER_PORT: "20129",
+                UPDATER_APP_PORT: String(port),
+                UPDATER_DEFAULT_PORT: String(DEFAULT_PORT),
+                UPDATER_WATCH_PIDS: JSON.stringify(watchPids),
+                UPDATER_TRAY_MODE: "1",
+                UPDATER_RELAUNCH: "1",
+                UPDATER_OPEN_BROWSER: noBrowser ? "0" : "1",
+              },
+            });
+            child.unref();
+
+            isShuttingDown = true;
+            console.log(`\n🚀 GitHub Release updater started in background.`);
+            console.log(`   Status URL : http://127.0.0.1:20129/update/status`);
+            console.log(`   Log file   : ${path.join(dataDir, "update", "install.log")}\n`);
+            cleanup();
+            setTimeout(() => process.exit(0), 200);
+            return;
+          } catch (err) {
+            console.error(`\n❌ Failed to start updater: ${err.message}`);
+            console.log(`   Manual release: ${releaseUrl}\n`);
+            await pause("Press Enter to return to menu...");
+            continue;
+          }
         } else if (choice === "web") {
           openBrowser(url);
           // Wait for user to come back
@@ -898,6 +982,7 @@ function startServer(updatePromise) {
 
     server.on("close", (code) => {
       if (isShuttingDown || code === 0) {
+        cleanup();
         process.exit(code || 0);
         return;
       }

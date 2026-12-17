@@ -1,0 +1,95 @@
+name: Sync Upstream Fork
+
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+    inputs:
+      target_branch:
+        description: 'Fork branch to sync upstream/master into'
+        required: false
+        default: 'antigravity-gzip-fix'
+      publish_release:
+        description: 'Auto-tag & publish GitHub Release if version has no release tag yet'
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    if: github.repository == 'gunseno/9router'
+    runs-on: ubuntu-latest
+    outputs:
+      release_tag: ${{ steps.tag_check.outputs.release_tag }}
+      release_ref: ${{ steps.tag_check.outputs.release_ref }}
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ inputs.target_branch || 'antigravity-gzip-fix' }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Fetch and merge upstream master
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/decolua/9router.git
+          git fetch upstream master
+          git merge --no-edit upstream/master
+
+      - name: Verify Antigravity MITM & GitHub updater tests pass
+        run: |
+          npm install --no-audit --no-fund
+          npx vitest --config tests/vitest.config.js run tests/unit/antigravity-mitm.test.js tests/unit/cli-launcher-process.test.js tests/unit/cli-build-artifacts.test.js tests/unit/github-updater.test.js
+
+      - name: Push synced branch
+        env:
+          TARGET_BRANCH: ${{ inputs.target_branch || 'antigravity-gzip-fix' }}
+        run: git push origin "HEAD:${TARGET_BRANCH}"
+
+      - name: Check if new version tag needs auto-release
+        id: tag_check
+        env:
+          PUBLISH_RELEASE: ${{ inputs.publish_release }}
+        run: |
+          VERSION=$(node -p "require('./cli/package.json').version")
+          TAG="v${VERSION}"
+          if ! echo "${VERSION}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "Invalid version in cli/package.json: ${VERSION}"
+            exit 1
+          fi
+
+          if [ "${PUBLISH_RELEASE}" = "false" ]; then
+            echo "publish_release=false; skipping auto-tag."
+            echo "release_tag=" >> "$GITHUB_OUTPUT"
+            echo "release_ref=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if git ls-remote --tags origin "refs/tags/${TAG}" | grep -q "refs/tags/${TAG}"; then
+            echo "Tag ${TAG} already exists on origin; no new release needed."
+            echo "release_tag=" >> "$GITHUB_OUTPUT"
+            echo "release_ref=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          git tag -a "${TAG}" -m "Release ${TAG} (auto-synced upstream with Antigravity MITM fix)"
+          git push origin "refs/tags/${TAG}"
+          echo "Created and pushed tag ${TAG}"
+          echo "release_tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "release_ref=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  release:
+    if: github.repository == 'gunseno/9router' && needs.sync.outputs.release_tag != ''
+    needs: sync
+    uses: ./.github/workflows/github-release.yml
+    with:
+      ref: ${{ needs.sync.outputs.release_ref }}
+      tag_name: ${{ needs.sync.outputs.release_tag }}

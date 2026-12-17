@@ -9,15 +9,22 @@ export const APP_CONFIG = {
 
 // GitHub configuration
 export const GITHUB_CONFIG = {
-  changelogUrl: "https://raw.githubusercontent.com/decolua/9router/refs/heads/master/CHANGELOG.md",
+  owner: "gunseno",
+  repo: "9router",
+  changelogUrl: "https://raw.githubusercontent.com/gunseno/9router/refs/heads/antigravity-gzip-fix/CHANGELOG.md",
+  releasesUrl: "https://github.com/gunseno/9router/releases",
+  latestReleaseApiUrl: "https://api.github.com/repos/gunseno/9router/releases/latest",
   donateUrl: "https://9router.com/api/donate",
 };
 
 // Updater configuration
 export const UPDATER_CONFIG = {
   npmPackageName: "9router",
-  installCmd: "npm i -g 9router",
-  installCmdLatest: "npm i -g 9router@latest --prefer-online",
+  githubOwner: "gunseno",
+  githubRepo: "9router",
+  releasesUrl: "https://github.com/gunseno/9router/releases/latest",
+  installCmd: "https://github.com/gunseno/9router/releases/latest",
+  installCmdLatest: "npm i -g https://github.com/gunseno/9router/releases/latest",
   shutdownCountdownSec: 3,
   exitDelayMs: 500,
   statusPort: 20129,
