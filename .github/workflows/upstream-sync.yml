@@ -1,0 +1,49 @@
+name: Sync Upstream Fork
+
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+    inputs:
+      target_branch:
+        description: 'Fork branch to sync upstream/master into'
+        required: false
+        default: 'antigravity-gzip-fix'
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    if: github.repository == 'gunseno/9router'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ inputs.target_branch || 'antigravity-gzip-fix' }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Fetch and merge upstream master
+        env:
+          TARGET_BRANCH: ${{ inputs.target_branch || 'antigravity-gzip-fix' }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/decolua/9router.git
+          git fetch upstream master
+          git merge --no-edit upstream/master
+
+      - name: Verify Antigravity MITM gzip fix is preserved
+        run: |
+          npm install --no-audit --no-fund
+          npx vitest --config tests/vitest.config.js run tests/unit/antigravity-mitm.test.js tests/unit/github-updater.test.js
+
+      - name: Push synced branch
+        env:
+          TARGET_BRANCH: ${{ inputs.target_branch || 'antigravity-gzip-fix' }}
+        run: git push origin "HEAD:${TARGET_BRANCH}"

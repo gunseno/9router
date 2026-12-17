@@ -1,0 +1,57 @@
+name: GitHub Release
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    if: github.repository == 'gunseno/9router'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+      - name: Verify release version
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $version = (Get-Content cli/package.json -Raw | ConvertFrom-Json).version
+          if ($tag -ne "v$version") { throw "Tag tidak cocok dengan versi package.json" }
+      - name: Run unit tests (Antigravity MITM & GitHub updater)
+        run: npx vitest --config tests/vitest.config.js run tests/unit/antigravity-mitm.test.js tests/unit/github-updater.test.js
+      - name: Build CLI
+        run: npm --prefix cli run build
+      - name: Pack CLI and generate SHA-256
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force release | Out-Null
+          npm pack ./cli --pack-destination ./release
+          $archive = Get-ChildItem release -Filter *.tgz | Select-Object -First 1
+          if (-not $archive) { throw 'Release archive missing' }
+          $hash = (Get-FileHash $archive.FullName -Algorithm SHA256).Hash.ToLower()
+          "$hash  $($archive.Name)" | Set-Content "$($archive.FullName).sha256" -Encoding ascii
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release/*.tgz
+            release/*.sha256
+      - name: Upload release artifacts (manual workflow_dispatch)
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: 9router-release-package
+          path: |
+            release/*.tgz
+            release/*.sha256

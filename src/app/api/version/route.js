@@ -1,61 +1,50 @@
-import https from "https";
-import pkg from "../../../../package.json" with { type: "json" };
+import { createRequire } from "module";
+import pkg from "../../../../package.json";
+import { UPDATER_CONFIG } from "@/shared/constants/config";
 
-const NPM_PACKAGE_NAME = "9router";
-const VERSION_CACHE_TTL_MS = 3600000; // cache npm latest lookup for 1h
+const require = createRequire(import.meta.url);
+const {
+  compareVersions,
+  fetchLatestGithubRelease,
+} = require("@/lib/updater/githubRelease");
 
-// Survive hot reload; one cache per process
-const versionCache = (global.__npmVersionCache ??= { value: null, fetchedAt: 0 });
+const VERSION_CACHE_TTL_MS = 3600000; // cache GitHub latest release lookup for 1h
+let versionCache = { value: null, fetchedAt: 0 };
 
-// Fetch latest version from npm registry
-function fetchLatestVersion() {
-  return new Promise((resolve) => {
-    const req = https.get(
-      `https://registry.npmjs.org/${NPM_PACKAGE_NAME}/latest`,
-      { timeout: 4000 },
-      (res) => {
-        let data = "";
-        res.on("data", (chunk) => (data += chunk));
-        res.on("end", () => {
-          try {
-            resolve(JSON.parse(data).version || null);
-          } catch {
-            resolve(null);
-          }
-        });
-      }
-    );
-    req.on("error", () => resolve(null));
-    req.on("timeout", () => { req.destroy(); resolve(null); });
-  });
-}
-
-function compareVersions(a, b) {
-  const pa = a.split(".").map(Number);
-  const pb = b.split(".").map(Number);
-  for (let i = 0; i < 3; i++) {
-    if (pa[i] > pb[i]) return 1;
-    if (pa[i] < pb[i]) return -1;
-  }
-  return 0;
-}
-
-async function getLatestVersionCached() {
+async function getLatestReleaseCached() {
   if (versionCache.value && Date.now() - versionCache.fetchedAt < VERSION_CACHE_TTL_MS) {
     return versionCache.value;
   }
-  const latest = await fetchLatestVersion();
-  if (latest) {
-    versionCache.value = latest;
-    versionCache.fetchedAt = Date.now();
+  try {
+    const release = await fetchLatestGithubRelease({
+      owner: UPDATER_CONFIG.githubOwner,
+      repo: UPDATER_CONFIG.githubRepo,
+      timeoutMs: 4000,
+    });
+    if (release) {
+      versionCache = { value: release, fetchedAt: Date.now() };
+      return release;
+    }
+  } catch {
+    // Non-fatal: dashboard version check stays quiet when offline or rate-limited
   }
-  return latest;
+  return versionCache.value || null;
 }
 
 export async function GET() {
-  const latestVersion = await getLatestVersionCached();
+  const release = await getLatestReleaseCached();
   const currentVersion = pkg.version;
+  const latestVersion = release?.version || null;
   const hasUpdate = latestVersion ? compareVersions(latestVersion, currentVersion) > 0 : false;
+  const tarballUrl = release?.tarballAsset?.url || null;
 
-  return Response.json({ currentVersion, latestVersion, hasUpdate });
+  return Response.json({
+    currentVersion,
+    latestVersion,
+    hasUpdate,
+    releaseUrl: release?.releaseUrl || UPDATER_CONFIG.releasesUrl,
+    tarballUrl,
+    checksumUrl: release?.checksumAsset?.url || null,
+    installCmd: tarballUrl ? `npm i -g "${tarballUrl}"` : UPDATER_CONFIG.releasesUrl,
+  });
 }

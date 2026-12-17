@@ -10,12 +10,12 @@ export async function POST() {
   }
 
   try {
-    // Kill sibling processes (cloudflared, MITM, stray next-server) to release file locks on Windows
+    // Stop only verified child processes (MITM/tunnel) for this DATA_DIR instance
     await killAppProcesses();
   } catch { /* best effort */ }
 
-  // Schedule detached updater then exit current server process
+  // Schedule detached GitHub Release updater then exit current server process
   spawnUpdaterAndExit();
 
-  return NextResponse.json({ success: true, message: "Updater started. This app will exit shortly." });
+  return NextResponse.json({ success: true, message: "GitHub Release updater started. This app will exit shortly." });
 }

@@ -48,10 +48,12 @@ export default function Sidebar({ onClose }) {
   const [showUpdateModal, setShowUpdateModal] = useState(false);
   const [isUpdating, setIsUpdating] = useState(false);
   const [shutdownCountdown, setShutdownCountdown] = useState(0);
+  const [updateMode, setUpdateMode] = useState("auto"); // "auto" | "manual"
+  const [updaterStatus, setUpdaterStatus] = useState(null);
   const [enableTranslator, setEnableTranslator] = useState(false);
   const { copied, copy } = useCopyToClipboard(2000);
 
-  const INSTALL_CMD = UPDATER_CONFIG.installCmdLatest;
+  const installCmd = updateInfo?.installCmd || UPDATER_CONFIG.installCmdLatest;
 
   useEffect(() => {
     useSettingsStore.getState().fetchSettings().then((data) => {
@@ -77,16 +79,29 @@ export default function Sidebar({ onClose }) {
     return pathname.startsWith(href);
   };
 
-  // Open manual update panel (no countdown yet — user must click Copy to trigger shutdown)
-  const handleUpdate = () => {
+  // Start verified GitHub Release auto-update (falls back to manual panel in dev mode)
+  const handleUpdate = async () => {
     setShowUpdateModal(false);
     setIsUpdating(true);
+    setUpdateMode("auto");
+    setUpdaterStatus({ phase: "starting", logTail: [], done: false, success: false, error: null });
+
+    try {
+      const res = await fetch("/api/version/update", { method: "POST" });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.success) {
+        setUpdateMode("manual");
+        return;
+      }
+    } catch {
+      setUpdateMode("manual");
+    }
   };
 
   // Triggered by Copy button inside ManualUpdatePanel: copy + countdown + shutdown
   const handleCopyAndShutdown = async () => {
-    try { await navigator.clipboard.writeText(INSTALL_CMD); } catch { /* clipboard blocked */ }
-    copy(INSTALL_CMD);
+    try { await navigator.clipboard.writeText(installCmd); } catch { /* clipboard blocked */ }
+    copy(installCmd);
     let remaining = UPDATER_CONFIG.shutdownCountdownSec;
     setShutdownCountdown(remaining);
     const timer = setInterval(() => {
@@ -103,10 +118,49 @@ export default function Sidebar({ onClose }) {
   const handleCancelUpdate = () => {
     setIsUpdating(false);
     setShutdownCountdown(0);
+    setUpdaterStatus(null);
   };
 
-  // Note: legacy updater poll removed. New flow: copy install cmd + shutdown server,
-  // user runs the command manually in another terminal.
+  // Poll detached updater status endpoint while server restarts
+  useEffect(() => {
+    if (!isUpdating || updateMode !== "auto") return;
+    let active = true;
+    let reloadAttempted = false;
+
+    const statusUrl = `http://127.0.0.1:${UPDATER_CONFIG.statusPort}/update/status`;
+    const poll = async () => {
+      if (!active) return;
+      try {
+        const res = await fetch(statusUrl, { cache: "no-store" });
+        if (res.ok) {
+          const data = await res.json();
+          if (!active) return;
+          setUpdaterStatus(data);
+          if (data.done && data.success && !reloadAttempted) {
+            reloadAttempted = true;
+            const checkAlive = setInterval(async () => {
+              if (!active) { clearInterval(checkAlive); return; }
+              try {
+                const ping = await fetch("/api/version", { cache: "no-store" });
+                if (ping.ok) {
+                  clearInterval(checkAlive);
+                  globalThis.location.reload();
+                }
+              } catch { /* wait until restarted server accepts connections */ }
+            }, 1000);
+          }
+        }
+      } catch { /* updater HTTP server still booting or already lingered out */ }
+    };
+
+    const interval = setInterval(poll, UPDATER_CONFIG.statusPollIntervalMs);
+    const initial = setTimeout(poll, 700);
+    return () => {
+      active = false;
+      clearInterval(interval);
+      clearTimeout(initial);
+    };
+  }, [isUpdating, updateMode]);
 
 
   return (
@@ -145,12 +199,12 @@ export default function Sidebar({ onClose }) {
                   Update now
                 </button>
                 <button
-                  onClick={() => copy(INSTALL_CMD)}
+                  onClick={() => copy(installCmd)}
                   title="Copy install command"
                   className="flex-1 text-left hover:opacity-80 transition-opacity cursor-pointer min-w-0"
                 >
                   <code className="block text-[10px] text-green-700/80 dark:text-amber-400/70 font-mono truncate">
-                    {copied ? "✓ copied!" : INSTALL_CMD}
+                    {copied ? "✓ copied!" : installCmd}
                   </code>
                 </button>
               </div>
@@ -373,8 +427,8 @@ export default function Sidebar({ onClose }) {
         onClose={() => setShowUpdateModal(false)}
         onConfirm={handleUpdate}
         title="Update 9Router"
-        message={`Show install command for v${updateInfo?.latestVersion || ""}? You can copy it and shutdown to install manually.`}
-        confirmText="Show Command"
+        message={`Download, verify SHA-256, and install v${updateInfo?.latestVersion || ""} from GitHub Releases (${UPDATER_CONFIG.githubOwner}/${UPDATER_CONFIG.githubRepo})? Saved data and credentials stay intact.`}
+        confirmText="Update Now"
         cancelText="Cancel"
         variant="primary"
       />
@@ -388,15 +442,24 @@ export default function Sidebar({ onClose }) {
           className="fixed inset-0 z-[100] flex items-center justify-center lg-scrim p-6"
         >
           {isUpdating ? (
-            <ManualUpdatePanel
-              latestVersion={updateInfo?.latestVersion}
-              installCmd={INSTALL_CMD}
-              copied={copied}
-              onCopyAndShutdown={handleCopyAndShutdown}
-              onCancel={handleCancelUpdate}
-              countdown={shutdownCountdown}
-              isDisconnected={isDisconnected}
-            />
+            updateMode === "auto" ? (
+              <AutoUpdatePanel
+                latestVersion={updateInfo?.latestVersion}
+                status={updaterStatus}
+                onSwitchManual={() => setUpdateMode("manual")}
+                onClose={handleCancelUpdate}
+              />
+            ) : (
+              <ManualUpdatePanel
+                latestVersion={updateInfo?.latestVersion}
+                installCmd={installCmd}
+                copied={copied}
+                onCopyAndShutdown={handleCopyAndShutdown}
+                onCancel={handleCancelUpdate}
+                countdown={shutdownCountdown}
+                isDisconnected={isDisconnected}
+              />
+            )
           ) : (
             <div className="text-center p-8">
               <div className="flex items-center justify-center size-16 rounded-full bg-red-500/20 text-red-500 mx-auto mb-4">
@@ -418,6 +481,62 @@ export default function Sidebar({ onClose }) {
 
 Sidebar.propTypes = {
   onClose: PropTypes.func,
+};
+
+function AutoUpdatePanel({ latestVersion, status, onSwitchManual, onClose }) {
+  const phase = status?.phase || "starting";
+  const done = Boolean(status?.done);
+  const success = Boolean(status?.success);
+  const error = status?.error || null;
+  const logTail = Array.isArray(status?.logTail) ? status.logTail : [];
+
+  return (
+    <div className="w-full max-w-lg rounded-[28px] lg-glass-strong border border-border p-6 text-text-main">
+      <div className="flex items-center gap-3 mb-4">
+        <div className="flex items-center justify-center size-11 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-400">
+          <span aria-hidden="true" className="material-symbols-outlined text-[24px]">
+            {done ? (success ? "check_circle" : "error") : "downloading"}
+          </span>
+        </div>
+        <div>
+          <h2 className="text-lg font-semibold">Updating 9Router{latestVersion ? ` to v${latestVersion}` : ""}</h2>
+          <p className="text-xs text-text-muted">
+            {error
+              ? `Failed (${phase}): ${error}`
+              : success
+                ? "Update installed. Waiting for server restart..."
+                : `Phase: ${phase}...`}
+          </p>
+        </div>
+      </div>
+
+      {logTail.length > 0 && (
+        <pre className="w-full max-h-44 overflow-auto px-3 py-2 rounded-[12px] lg-inset mb-4 text-[11px] font-mono text-text-muted whitespace-pre-wrap">
+          {logTail.join("\n")}
+        </pre>
+      )}
+
+      {done && !success && (
+        <div className="flex gap-2">
+          <Button variant="secondary" onClick={onClose}>Close</Button>
+          <Button variant="primary" fullWidth onClick={onSwitchManual}>Use Manual Command</Button>
+        </div>
+      )}
+
+      {done && success && (
+        <Button variant="secondary" fullWidth onClick={() => globalThis.location.reload()}>
+          Reload Dashboard
+        </Button>
+      )}
+    </div>
+  );
+}
+
+AutoUpdatePanel.propTypes = {
+  latestVersion: PropTypes.string,
+  status: PropTypes.object,
+  onSwitchManual: PropTypes.func.isRequired,
+  onClose: PropTypes.func.isRequired,
 };
 
 function ManualUpdatePanel({ latestVersion, installCmd, copied, onCopyAndShutdown, onCancel, countdown, isDisconnected }) {
