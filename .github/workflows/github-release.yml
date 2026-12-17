@@ -4,6 +4,16 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: 'Git ref or commit SHA to build and release'
+        required: false
+        type: string
+      tag_name:
+        description: 'Release tag name (e.g. v0.6.4)'
+        required: false
+        type: string
 
 permissions:
   contents: write
@@ -14,20 +24,29 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
       - uses: actions/setup-node@v4
         with:
           node-version: 22
       - name: Install dependencies
         run: npm install --no-audit --no-fund
       - name: Verify release version
-        if: startsWith(github.ref, 'refs/tags/')
         shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.tag_name }}
+          REF_NAME: ${{ github.ref_name }}
+          FULL_REF: ${{ github.ref }}
         run: |
-          $tag = "${{ github.ref_name }}"
+          $tag = if ($env:INPUT_TAG) { $env:INPUT_TAG } elseif ($env:FULL_REF -like 'refs/tags/*') { $env:REF_NAME } else { '' }
+          if (-not $tag) {
+            Write-Host "No tag specified (workflow_dispatch build only); skipping tag version match."
+            exit 0
+          }
           $version = (Get-Content cli/package.json -Raw | ConvertFrom-Json).version
-          if ($tag -ne "v$version") { throw "Tag tidak cocok dengan versi package.json" }
-      - name: Run unit tests (Antigravity MITM & GitHub updater)
-        run: npx vitest --config tests/vitest.config.js run tests/unit/antigravity-mitm.test.js tests/unit/github-updater.test.js
+          if ($tag -ne "v$version") { throw "Tag $tag tidak cocok dengan versi cli/package.json (v$version)" }
+      - name: Run unit tests (Antigravity MITM, CLI, & GitHub updater)
+        run: npx vitest --config tests/vitest.config.js run tests/unit/antigravity-mitm.test.js tests/unit/cli-launcher-process.test.js tests/unit/cli-build-artifacts.test.js tests/unit/github-updater.test.js
       - name: Build CLI
         run: npm --prefix cli run build
       - name: Pack CLI and generate SHA-256
@@ -40,9 +59,10 @@ jobs:
           $hash = (Get-FileHash $archive.FullName -Algorithm SHA256).Hash.ToLower()
           "$hash  $($archive.Name)" | Set-Content "$($archive.FullName).sha256" -Encoding ascii
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/')
+        if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_call'
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ inputs.tag_name || github.ref_name }}
           generate_release_notes: true
           files: |
             release/*.tgz
